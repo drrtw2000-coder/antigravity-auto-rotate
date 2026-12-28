@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antigravity-auto-rotate"
+version = "0.1.0"
+description = "Zero-dependency quota-exhaustion account rotator and mid-session conversation resumer for Antigravity Desktop."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+antigravity-rotate = "antigravity_rotator.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/drrtw2000-coder/antigravity-auto-rotate"
+Repository = "https://github.com/drrtw2000-coder/antigravity-auto-rotate"
+
+[tool.setuptools.packages.find]
+include = ["antigravity_rotator*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
