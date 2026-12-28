@@ -290,6 +290,23 @@ def build_handoff_prompt(
     return "\n".join(parts)
 
 
+_RESUMED_PREFIX_RE = re.compile(r"^(?:\s*\[resumed(?:\s+#?\d+)?\]\s*)+", re.IGNORECASE)
+
+
+def strip_resumed_prefixes(title: str) -> str:
+    """Remove one or more leading `[Resumed]` tags and normalize whitespace."""
+    collapsed = " ".join((title or "").splitlines()).strip()
+    return _RESUMED_PREFIX_RE.sub("", collapsed).strip()
+
+
+def format_resumed_title(raw_title: str, *, fallback: str = "session", max_base_chars: int = 60) -> str:
+    """Return an idempotent `[Resumed] <title>` without stacking tags across rotations."""
+    base = strip_resumed_prefixes(redact_secrets(raw_title or ""))
+    if not base:
+        base = strip_resumed_prefixes(redact_secrets(fallback or "session")) or "session"
+    return f"[Resumed] {base[:max_base_chars].strip()}"
+
+
 def resume_conversation(
     cfg: RotatorConfig,
     hub: HubInfo | None,
@@ -320,11 +337,12 @@ def resume_conversation(
             project_id = project_id or (str(meta.get("projectId") or "").strip() or None)
             old_title = str(ann.get("title") or state.get("summary") or old_title).strip()
 
+    clean_old_title = strip_resumed_prefixes(old_title)
     prompt_text = build_handoff_prompt(
         event,
         old_email=old_email,
         new_email=new_email,
-        old_title=old_title,
+        old_title=clean_old_title,
     )
     if old_cid:
         atomic_write_text(cfg.handoffs_dir / f"{_safe_filename_id(old_cid)}.md", prompt_text + "\n")
@@ -336,10 +354,12 @@ def resume_conversation(
     if hub is None:
         return None, "handoff written (new hub not reachable)"
 
-    title_base = redact_secrets(old_title or str(event.get("lastUserInput") or old_cid or "session"))
-    title_base = title_base.replace("\n", " ").strip()[:60]
+    title = format_resumed_title(
+        old_title or str(event.get("lastUserInput") or ""),
+        fallback=old_cid or "session",
+    )
     payload: dict[str, Any] = {
-        "title": f"[Resumed] {title_base}",
+        "title": title,
         "tags": ["auto-rotated"],
         "prompt": [{"text": prompt_text}],
     }

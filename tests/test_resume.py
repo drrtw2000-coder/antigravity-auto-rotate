@@ -6,6 +6,7 @@ from antigravity_rotator.resume import (
     HubInfo,
     build_handoff_prompt,
     find_live_hub,
+    format_resumed_title,
     list_running_conversations,
     resume_conversation,
 )
@@ -145,3 +146,34 @@ def test_resume_interrupted_by_rotation_writes_per_conv_handoff_only(tmp_path: P
     hf = (cfg.handoffs_dir / "run-2.md").read_text(encoding="utf-8")
     assert "still running" in hf
     assert "Build Job" in hf
+
+
+def test_format_resumed_title_deduplicates_stacked_prefixes(tmp_path: Path):
+    assert (
+        format_resumed_title("[Resumed] [Resumed] [Resumed] Product Revenue Potential Evaluation")
+        == "[Resumed] Product Revenue Potential Evaluation"
+    )
+    assert format_resumed_title("  [resumed #2] [Resumed] Task\nName  ") == "[Resumed] Task Name"
+    assert format_resumed_title("[Resumed] [Resumed]", fallback="abc-123") == "[Resumed] abc-123"
+
+    cfg = RotatorConfig(state_dir=str(tmp_path / "state"))
+    hub = HubInfo(pid=222, http_port=1002, csrf_token="tok", ls_version="2.43.1", path=tmp_path / "h.json")
+    seen_titles = []
+
+    def fake_rpc(url, headers, body):
+        if url.endswith("/GetConversation"):
+            return 200, {"metadata": {"projectId": "p1"}, "annotations": {"title": "[Resumed] [Resumed] My Session"}}
+        seen_titles.append(body["title"])
+        return 200, {"conversation": {"id": "new-1"}}
+
+    new_id, _ = resume_conversation(
+        cfg,
+        hub,
+        {"conversationId": "old-1", "rootConversationId": "old-1"},
+        old_email="a@gmail.com",
+        new_email="b@gmail.com",
+        rpc_call=fake_rpc,
+    )
+    assert new_id == "new-1"
+    assert seen_titles == ["[Resumed] My Session"]
+    assert "[Resumed] [Resumed]" not in (cfg.handoffs_dir / "old-1.md").read_text(encoding="utf-8")
