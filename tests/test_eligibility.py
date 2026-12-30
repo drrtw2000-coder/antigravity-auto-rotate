@@ -199,3 +199,25 @@ def test_select_next_account_short_circuits_on_fresh_full_ready_account(tmp_path
     assert refreshed == []
     assert probed == ["tok-b_full"]
     assert len(checked) == 1
+
+
+def test_select_next_account_reprobes_exhausted_cooldowns_when_no_candidate_viable(tmp_path: Path):
+    acc_dir = tmp_path / "accounts"
+    _write_acc(acc_dir, "a", "active@gmail.com", ["ready"])
+    _write_acc(acc_dir, "r", "reset-early@gmail.com", ["ready"], exp_offset=3600)
+
+    cfg = RotatorConfig(state_dir=str(tmp_path / "state"), accounts_dir=str(acc_dir))
+    state = RotatorState()
+    now = time.time()
+    state.mark_exhausted("reset-early@gmail.com", "gemini", now + 86400)
+
+    def fake_post(url, headers, body):
+        if url == LOAD_CODE_ASSIST_URL:
+            return 200, {"currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "aicode-consumers"}
+        return 200, {"groups": [{"displayName": "Gemini Models", "buckets": [{"bucketId": "gemini-weekly", "remainingFraction": 1.0}]}]}
+
+    picked, _ = select_next_account(
+        cfg, state, current_email="active@gmail.com", pool="gemini", http_post=fake_post, refresh_fn=lambda *_: False, now=now
+    )
+    assert picked is not None and picked.email == "reset-early@gmail.com"
+    assert state.is_exhausted("reset-early@gmail.com", "gemini", now=now) is False

@@ -394,13 +394,27 @@ def select_next_account(
         )
     checked: list[PoolCheckResult] = []
     viable: list[tuple[AccountCandidate, PoolCheckResult]] = []
+    exhausted_skipped: list[AccountCandidate] = []
 
     current_low = (current_email or "").lower()
 
     for cand in candidates:
         if cand.email.lower() == current_low:
             continue
-        if state.is_ineligible(cand.email, now) or state.is_exhausted(cand.email, pool, now):
+        if state.is_ineligible(cand.email, now):
+            checked.append(
+                PoolCheckResult(
+                    email=cand.email,
+                    account_id=cand.id,
+                    tags=cand.tags,
+                    eligible=False,
+                    reason="cooldown",
+                    skipped_cooldown=True,
+                )
+            )
+            continue
+        if state.is_exhausted(cand.email, pool, now):
+            exhausted_skipped.append(cand)
             checked.append(
                 PoolCheckResult(
                     email=cand.email,
@@ -437,6 +451,34 @@ def select_next_account(
             return res, checked
 
         viable.append((cand, res))
+
+    # Self-heal if Google reset quotas earlier than recorded `resetTime`:
+    # when no non-cooled candidate is viable, re-probe exhausted-cooled accounts live once.
+    if not viable and exhausted_skipped:
+        for cand in exhausted_skipped:
+            res = check_account_live(cand, cfg, http_post=http_post, refresh_fn=refresh_fn, now=now)
+            checked.append(res)
+            if not res.eligible:
+                if res.reason == "VALIDATION_REQUIRED" or res.reason.startswith("currentTier="):
+                    state.mark_ineligible(cand.email, now + cfg.ineligible_cooldown_seconds)
+                continue
+            frac = res.pool_fraction(pool)
+            if frac is None or frac < cfg.min_quota_fraction:
+                continue
+            # Live quota recovered early — clear stale cooldown for this pool.
+            bucket = state.exhausted_until.get(cand.email.lower())
+            if bucket and pool in bucket:
+                bucket.pop(pool, None)
+                if not bucket:
+                    state.exhausted_until.pop(cand.email.lower(), None)
+            if (
+                cfg.strategy == "max-quota"
+                and short_circuit_ready_fraction is not None
+                and cand.tag_rank == 0
+                and frac >= short_circuit_ready_fraction
+            ):
+                return res, checked
+            viable.append((cand, res))
 
     if not viable:
         return None, checked
