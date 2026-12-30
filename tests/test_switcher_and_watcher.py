@@ -34,8 +34,8 @@ def _write_acc(acc_dir: Path, acc_id: str, email: str, tags):
 
 def test_parse_active_app_account_from_am_current_table():
     sample = """
-│ Antigravity App (Classic) ┆ alice@example.com ┆ Yes (v2.43.1) │
-│ Antigravity IDE           ┆ bob@example.com   ┆ No            │
+│ Antigravity App (Classic) ┆ alice@example.com       ┆ Yes (v2.43.1) │
+│ Antigravity IDE           ┆ bob@example.com         ┆ No            │
 """
     assert parse_active_app_account(sample) == "alice@example.com"
 
@@ -277,3 +277,75 @@ def test_watcher_resumes_late_preswitch_event_during_cooldown_without_switching(
     assert out.resumed_conv_ids == ["resumed-late-b"]
     st2 = load_state(cfg)
     assert st2.resumed_conversations["late-b"]["new_conversation_id"] == "resumed-late-b"
+
+
+def test_watcher_logs_live_snapshot_and_reresumes_on_new_account(tmp_path: Path):
+    acc_dir = tmp_path / "accounts"
+    daemon_dir = tmp_path / "daemon"
+    daemon_dir.mkdir(parents=True)
+    (daemon_dir / "hub_1001.json").write_text(
+        json.dumps({"pid": 111, "httpPort": 1001, "csrfToken": "c1", "lsVersion": "2.43.1"}),
+        encoding="utf-8",
+    )
+    _write_acc(acc_dir, "1", "a@gmail.com", ["ready"])
+    _write_acc(acc_dir, "2", "b@gmail.com", ["ready"])
+    _write_acc(acc_dir, "3", "c@gmail.com", ["ready"])
+
+    cfg = RotatorConfig(
+        state_dir=str(tmp_path / "state"),
+        accounts_dir=str(acc_dir),
+        daemon_dir=str(daemon_dir),
+        debounce_seconds=0.0,
+        hub_ready_timeout_seconds=5,
+        cooldown_seconds=60,
+    )
+    st = load_state(cfg)
+    # Previously resumed from a -> b 2h ago; now continuing thread on b and hitting quota -> MUST re-resume to c!
+    st.record_resumed("shared-conv", "resumed-prev", from_email="a@gmail.com", target_email="b@gmail.com", now=1000.0)
+    save_state(cfg, st, now=1000.0)
+
+    enqueue_event(
+        cfg,
+        {"detected_at": 8200.0, "kind": "quota_exhausted", "pool": "gemini", "conversationId": "shared-conv", "rootConversationId": "shared-conv", "reset_in_seconds": 3600},
+    )
+
+    def fake_switch(_cfg, _email):
+        (daemon_dir / "hub_2002.json").write_text(
+            json.dumps({"pid": 222, "httpPort": 2002, "csrfToken": "c2", "lsVersion": "2.43.1"}),
+            encoding="utf-8",
+        )
+        return True, "ok"
+
+    def fake_post(url, headers, body):
+        if url == LOAD_CODE_ASSIST_URL:
+            return 200, {"currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "aicode-consumers"}
+        return 200, {"groups": [{"displayName": "Gemini Models", "buckets": [{"bucketId": "gemini-weekly", "remainingFraction": 0.9, "resetTime": "2027-01-05T00:00:00Z"}]}]}
+
+    def fake_rpc(url, headers, body):
+        if url.endswith("/ListConversations"):
+            return 200, {"conversations": []}
+        if url.endswith("/GetConversation"):
+            return 200, {"metadata": {"projectId": "p1"}, "state": {"summary": "Shared"}}
+        if url.endswith("/CreateConversation"):
+            return 200, {"conversation": {"id": "resumed-on-c"}}
+        return 404, {}
+
+    out = process_queued_events(
+        cfg,
+        wait_debounce=False,
+        http_post=fake_post,
+        refresh_fn=lambda *_: False,
+        get_active_fn=lambda _: "b@gmail.com",
+        switch_fn=fake_switch,
+        rpc_call=fake_rpc,
+        pid_alive_fn=lambda pid: pid in (111, 222),
+        toast_fn=lambda *_: None,
+        now_fn=lambda: 8200.0,
+    )
+    assert out.action == "switched"
+    assert out.new_conv_id == "resumed-on-c"
+    snap_path = tmp_path / "state" / "quota-snapshots.jsonl"
+    assert snap_path.is_file()
+    snap = json.loads(snap_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert snap["source"] == "live"
+    assert any(a["frac"] == 0.9 for a in snap["accounts"])

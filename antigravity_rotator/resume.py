@@ -290,21 +290,65 @@ def build_handoff_prompt(
     return "\n".join(parts)
 
 
-_RESUMED_PREFIX_RE = re.compile(r"^(?:\s*\[resumed(?:\s+#?\d+)?\]\s*)+", re.IGNORECASE)
+_RESUMED_PREFIX_RE = re.compile(
+    r"^(?:\s*(?:\[resumed(?:\s+#?\d+)?\]|↺\s*[^·]{1,40}\s*·)\s*)+",
+    re.IGNORECASE,
+)
 
 
-def strip_resumed_prefixes(title: str) -> str:
-    """Remove one or more leading `[Resumed]` tags and normalize whitespace."""
+def strip_resumed_prefixes(title: str, *, project_name: str = "") -> str:
+    """Remove stacked `[Resumed]` or `↺ <project> · ` tags and normalize whitespace."""
     collapsed = " ".join((title or "").splitlines()).strip()
-    return _RESUMED_PREFIX_RE.sub("", collapsed).strip()
+    cleaned = _RESUMED_PREFIX_RE.sub("", collapsed).strip()
+    if project_name:
+        proj = " ".join(project_name.split()).strip()
+        if proj:
+            prefix_re = re.compile(rf"^(?:\s*{re.escape(proj[:28].strip())}\s*·\s*)+", re.IGNORECASE)
+            cleaned = prefix_re.sub("", cleaned).strip()
+    return cleaned
 
 
-def format_resumed_title(raw_title: str, *, fallback: str = "session", max_base_chars: int = 60) -> str:
-    """Return an idempotent `[Resumed] <title>` without stacking tags across rotations."""
-    base = strip_resumed_prefixes(redact_secrets(raw_title or ""))
+def resolve_project_name(
+    hub: HubInfo | None,
+    project_id: str | None,
+    *,
+    workspace_paths: list[str] | None = None,
+    rpc_call: RpcCallFn = default_rpc_call,
+) -> str:
+    """Resolve human-readable project folder name via LanguageServerService/ReadProject."""
+    if hub is not None and project_id:
+        url = f"http://127.0.0.1:{hub.http_port}/exa.language_server_pb.LanguageServerService/ReadProject"
+        headers = {
+            "Content-Type": "application/json",
+            "x-codeium-csrf-token": hub.csrf_token,
+        }
+        st, resp = rpc_call(url, headers, {"id": project_id})
+        if st == 200 and isinstance(resp, dict):
+            name = str((resp.get("project") or {}).get("name") or "").strip()
+            if name:
+                return name
+    for ws in workspace_paths or []:
+        base = Path(str(ws)).name.strip()
+        if base:
+            return base
+    return ""
+
+
+def format_resumed_title(
+    raw_title: str,
+    *,
+    project_name: str = "",
+    fallback: str = "session",
+    max_base_chars: int = 48,
+) -> str:
+    """Return an idempotent compact sidebar title with project name up front."""
+    proj = " ".join(redact_secrets(project_name or "").splitlines()).strip()[:28].strip()
+    base = strip_resumed_prefixes(redact_secrets(raw_title or ""), project_name=proj)
     if not base:
-        base = strip_resumed_prefixes(redact_secrets(fallback or "session")) or "session"
-    return f"[Resumed] {base[:max_base_chars].strip()}"
+        base = strip_resumed_prefixes(redact_secrets(fallback or "session"), project_name=proj) or "session"
+    if proj:
+        return f"↺ {proj} · {base[:max_base_chars].strip()}"
+    return f"[Resumed] {base[:60].strip()}"
 
 
 def resume_conversation(
@@ -337,7 +381,13 @@ def resume_conversation(
             project_id = project_id or (str(meta.get("projectId") or "").strip() or None)
             old_title = str(ann.get("title") or state.get("summary") or old_title).strip()
 
-    clean_old_title = strip_resumed_prefixes(old_title)
+    project_name = resolve_project_name(
+        hub,
+        project_id,
+        workspace_paths=list(event.get("workspacePaths") or []),
+        rpc_call=rpc_call,
+    )
+    clean_old_title = strip_resumed_prefixes(old_title, project_name=project_name)
     prompt_text = build_handoff_prompt(
         event,
         old_email=old_email,
@@ -356,6 +406,7 @@ def resume_conversation(
 
     title = format_resumed_title(
         old_title or str(event.get("lastUserInput") or ""),
+        project_name=project_name,
         fallback=old_cid or "session",
     )
     payload: dict[str, Any] = {

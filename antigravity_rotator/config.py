@@ -55,11 +55,15 @@ class RotatorConfig:
     include_untagged_with_project: bool = True
     excluded_emails: list[str] = field(default_factory=list)
     strategy: str = "max-quota"  # "max-quota" | "expiring-soon"
-    min_quota_fraction: float = 0.02
+    min_quota_fraction: float = 0.08
     verify_live_load_code_assist: bool = True
     token_min_ttl_seconds: int = 180
     ineligible_cooldown_seconds: int = 6 * 3600
     default_exhausted_cooldown_seconds: int = 3600
+    prewarm_enabled: bool = True
+    prewarm_top_n: int = 3
+    prewarm_min_ttl_seconds: int = 600
+    prewarm_interval_seconds: int = 2400
 
     # Trigger rules
     rotate_on_quota_exhausted: bool = True

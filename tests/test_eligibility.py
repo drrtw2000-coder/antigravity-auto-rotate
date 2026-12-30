@@ -221,3 +221,132 @@ def test_select_next_account_reprobes_exhausted_cooldowns_when_no_candidate_viab
     )
     assert picked is not None and picked.email == "reset-early@gmail.com"
     assert state.is_exhausted("reset-early@gmail.com", "gemini", now=now) is False
+
+
+def test_select_next_account_expiring_soon_picks_soonest_over_tag_rank(tmp_path: Path):
+    acc_dir = tmp_path / "accounts"
+    _write_acc(acc_dir, "later", "ready-later@gmail.com", ["ready"], exp_offset=3600)
+    _write_acc(acc_dir, "soon", "eligible-soon@gmail.com", ["eligible"], exp_offset=3600)
+    cfg = RotatorConfig(
+        state_dir=str(tmp_path / "state"),
+        accounts_dir=str(acc_dir),
+        strategy="expiring-soon",
+    )
+    state = RotatorState()
+    resets = {
+        "tok-later": "2027-01-06T00:00:00Z",
+        "tok-soon": "2026-12-31T08:00:00Z",
+    }
+
+    def fake_post(url, headers, body):
+        tok = headers["Authorization"].split(" ", 1)[1]
+        if url == LOAD_CODE_ASSIST_URL:
+            return 200, {"currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "aicode-consumers"}
+        return 200, {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [{"bucketId": "gemini-weekly", "remainingFraction": 1.0, "resetTime": resets[tok]}],
+                }
+            ]
+        }
+
+    picked, checked = select_next_account(
+        cfg, state, current_email="active@gmail.com", pool="gemini", http_post=fake_post, refresh_fn=lambda *_: False
+    )
+    assert picked is not None and picked.email == "eligible-soon@gmail.com"
+    assert len(checked) == 2
+
+
+def test_check_account_live_retries_once_on_401(tmp_path: Path):
+    acc_dir = tmp_path / "accounts"
+    _write_acc(acc_dir, "stale", "stale@gmail.com", ["ready"], exp_offset=3600)
+    cfg = RotatorConfig(state_dir=str(tmp_path / "state"), accounts_dir=str(acc_dir))
+    state = RotatorState()
+    refreshes = []
+
+    def fake_refresh(_cfg, aid):
+        refreshes.append(aid)
+        _write_acc(acc_dir, aid, "stale@gmail.com", ["ready"], exp_offset=3600)
+        # Swap token string so fake_post accepts it
+        p = acc_dir / f"{aid}.json"
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d["token"]["access_token"] = "tok-fresh"
+        p.write_text(json.dumps(d), encoding="utf-8")
+        return True
+
+    def fake_post(url, headers, body):
+        tok = headers["Authorization"].split(" ", 1)[1]
+        if url == LOAD_CODE_ASSIST_URL:
+            if tok != "tok-fresh":
+                return 401, {"error": {"message": "invalid authentication credentials"}}
+            return 200, {"currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "aicode-consumers"}
+        return 200, {"groups": [{"displayName": "Gemini Models", "buckets": [{"bucketId": "gemini-weekly", "remainingFraction": 0.88}]}]}
+
+    picked, _ = select_next_account(
+        cfg, state, current_email="active@gmail.com", pool="gemini", http_post=fake_post, refresh_fn=fake_refresh
+    )
+    assert refreshes == ["stale"]
+    assert picked is not None and picked.email == "stale@gmail.com"
+    assert picked.token_refreshed is True
+    assert picked.gemini_fraction == 0.88
+
+
+def test_prewarm_next_tokens_targets_soonest_expiring_candidates(tmp_path: Path):
+    from antigravity_rotator.eligibility import prewarm_next_tokens
+
+    acc_dir = tmp_path / "accounts"
+    acc_dir.mkdir()
+    now = 1_800_000_000.0
+
+    def _make(aid, email, tags, reset_iso, exp_off, groups=1):
+        (acc_dir / f"{aid}.json").write_text(
+            json.dumps(
+                {
+                    "id": aid,
+                    "email": email,
+                    "tags": tags,
+                    "disabled": False,
+                    "banned": False,
+                    "validation_blocked": False,
+                    "token": {
+                        "access_token": f"tok-{aid}",
+                        "expiry_timestamp": now + exp_off,
+                        "project_id": "aicode-consumers",
+                        "oauth_client_key": "antigravity_unified",
+                    },
+                    "quota": {
+                        "quota_groups": (
+                            [{"display_name": "Gemini Models", "buckets": [{"reset_time": reset_iso}]}]
+                            if groups > 0
+                            else []
+                        )
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    _make("1", "later@gmail.com", ["ready"], "2027-01-06T00:00:00Z", -10)
+    _make("2", "soon-expired@gmail.com", ["eligible"], "2026-12-31T01:00:00Z", -10)
+    _make("3", "soon-fresh@gmail.com", ["ready"], "2026-12-31T02:00:00Z", 3600)
+    _make("4", "empty-groups@gmail.com", ["ready"], "2026-12-30T23:00:00Z", -10, groups=0)
+
+    cfg = RotatorConfig(
+        state_dir=str(tmp_path / "state"),
+        accounts_dir=str(acc_dir),
+        strategy="expiring-soon",
+        prewarm_top_n=2,
+        prewarm_min_ttl_seconds=600,
+    )
+    refreshed = []
+    out = prewarm_next_tokens(
+        cfg,
+        RotatorState(),
+        current_email="active@gmail.com",
+        refresh_fn=lambda _c, aid: (refreshed.append(aid), True)[1],
+        now=now,
+    )
+    # empty-groups skipped; top 2 are soon-expired (needs refresh) and soon-fresh (already fresh)
+    assert refreshed == ["2"]
+    assert out == ["soon-expired@gmail.com"]

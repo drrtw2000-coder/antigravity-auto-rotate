@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -304,6 +306,13 @@ def check_account_live(
 
     if cfg.verify_live_load_code_assist:
         st, body = http_post(LOAD_CODE_ASSIST_URL, headers, {"metadata": {"ideType": "ANTIGRAVITY"}})
+        # Self-heal unexpired-looking access tokens invalidated server-side (HTTP 401).
+        if st == 401 and not refreshed and cand.id and refresh_fn(cfg, cand.id):
+            refreshed = True
+            access_token, exp = _read_account_token(cfg, cand.id)
+            if access_token:
+                headers["Authorization"] = f"Bearer {access_token}"
+                st, body = http_post(LOAD_CODE_ASSIST_URL, headers, {"metadata": {"ideType": "ANTIGRAVITY"}})
         ok, reason, ct, proj = parse_load_code_assist(st, body)
         if not ok:
             return PoolCheckResult(
@@ -397,7 +406,24 @@ def select_next_account(
     exhausted_skipped: list[AccountCandidate] = []
 
     current_low = (current_email or "").lower()
+    use_parallel = cfg.strategy == "expiring-soon" or short_circuit_ready_fraction is None
 
+    def _evaluate_result(cand: AccountCandidate, res: PoolCheckResult) -> bool:
+        checked.append(res)
+        if not res.eligible:
+            if res.reason == "VALIDATION_REQUIRED" or res.reason.startswith("currentTier="):
+                state.mark_ineligible(cand.email, now + cfg.ineligible_cooldown_seconds)
+            return False
+        frac = res.pool_fraction(pool)
+        if frac is None or frac < cfg.min_quota_fraction:
+            rst_ts = _parse_rfc3339(res.pool_reset_time(pool))
+            until = rst_ts if (rst_ts and rst_ts > now) else (now + cfg.default_exhausted_cooldown_seconds)
+            state.mark_exhausted(cand.email, pool, until)
+            return False
+        viable.append((cand, res))
+        return True
+
+    to_probe: list[AccountCandidate] = []
     for cand in candidates:
         if cand.email.lower() == current_low:
             continue
@@ -426,31 +452,43 @@ def select_next_account(
                 )
             )
             continue
+        to_probe.append(cand)
 
-        res = check_account_live(cand, cfg, http_post=http_post, refresh_fn=refresh_fn, now=now)
-        checked.append(res)
+    if use_parallel and len(to_probe) > 1:
+        refresh_lock = threading.Lock()
 
-        if not res.eligible:
-            if res.reason == "VALIDATION_REQUIRED" or res.reason.startswith("currentTier="):
-                state.mark_ineligible(cand.email, now + cfg.ineligible_cooldown_seconds)
-            continue
+        def _locked_refresh(c: RotatorConfig, account_id: str) -> bool:
+            with refresh_lock:
+                return refresh_fn(c, account_id)
 
-        frac = res.pool_fraction(pool)
-        if frac is None or frac < cfg.min_quota_fraction:
-            rst_ts = _parse_rfc3339(res.pool_reset_time(pool))
-            until = rst_ts if (rst_ts and rst_ts > now) else (now + cfg.default_exhausted_cooldown_seconds)
-            state.mark_exhausted(cand.email, pool, until)
-            continue
-
-        if (
-            cfg.strategy == "max-quota"
-            and short_circuit_ready_fraction is not None
-            and cand.tag_rank == 0
-            and frac >= short_circuit_ready_fraction
-        ):
-            return res, checked
-
-        viable.append((cand, res))
+        workers = min(8, len(to_probe))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            results = list(
+                executor.map(
+                    lambda c: check_account_live(
+                        c,
+                        cfg,
+                        http_post=http_post,
+                        refresh_fn=_locked_refresh,
+                        now=now,
+                    ),
+                    to_probe,
+                )
+            )
+        for cand, res in zip(to_probe, results):
+            _evaluate_result(cand, res)
+    else:
+        for cand in to_probe:
+            res = check_account_live(cand, cfg, http_post=http_post, refresh_fn=refresh_fn, now=now)
+            if _evaluate_result(cand, res):
+                frac = res.pool_fraction(pool) or 0.0
+                if (
+                    cfg.strategy == "max-quota"
+                    and short_circuit_ready_fraction is not None
+                    and cand.tag_rank == 0
+                    and frac >= short_circuit_ready_fraction
+                ):
+                    return res, checked
 
     # Self-heal if Google reset quotas earlier than recorded `resetTime`:
     # when no non-cooled candidate is viable, re-probe exhausted-cooled accounts live once.
@@ -494,3 +532,67 @@ def select_next_account(
 
     viable.sort(key=sort_key)
     return viable[0][1], checked
+
+
+def _cached_gemini_reset_ts(record: dict[str, Any]) -> float:
+    q = record.get("quota") or {}
+    if not isinstance(q, dict):
+        return float("inf")
+    resets: list[float] = []
+    for grp in q.get("quota_groups") or []:
+        if not isinstance(grp, dict):
+            continue
+        dname = str(grp.get("display_name") or grp.get("displayName") or "").lower()
+        if "gemini" not in dname or "argon" in dname:
+            continue
+        for b in grp.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            rt = b.get("reset_time") or b.get("resetTime")
+            rts = _parse_rfc3339(rt) if isinstance(rt, str) else None
+            if rts is not None:
+                resets.append(rts)
+    return min(resets) if resets else float("inf")
+
+
+def prewarm_next_tokens(
+    cfg: RotatorConfig,
+    state: RotatorState,
+    *,
+    current_email: str | None = None,
+    refresh_fn: RefreshFn = default_refresh_account,
+    now: float | None = None,
+) -> list[str]:
+    """Refresh access tokens for the top soonest-expiring candidates when idle."""
+    if not cfg.prewarm_enabled or cfg.prewarm_top_n <= 0:
+        return []
+    now = time.time() if now is None else now
+    records = load_account_records(cfg)
+    rec_by_email = {str(r.get("email") or "").lower(): r for r in records if r.get("email")}
+    candidates = filter_candidates(records, cfg)
+    current_low = (current_email or "").lower()
+
+    ranked: list[tuple[tuple[float, int, str], AccountCandidate]] = []
+    for cand in candidates:
+        em_low = cand.email.lower()
+        if em_low == current_low:
+            continue
+        if state.is_ineligible(cand.email, now) or state.is_exhausted(cand.email, "gemini", now):
+            continue
+        rec = rec_by_email.get(em_low) or {}
+        groups = (rec.get("quota") or {}).get("quota_groups")
+        # Skip accounts whose cached quota_groups is explicitly empty (likely VALIDATION_REQUIRED).
+        if isinstance(groups, list) and len(groups) == 0:
+            continue
+        rst_ts = _cached_gemini_reset_ts(rec)
+        sort_key = (rst_ts, cand.tag_rank, em_low) if cfg.strategy == "expiring-soon" else (float(cand.tag_rank), rst_ts, em_low)
+        ranked.append((sort_key, cand))
+
+    ranked.sort(key=lambda item: item[0])
+    refreshed: list[str] = []
+    for _, cand in ranked[: cfg.prewarm_top_n]:
+        if (cand.expiry_timestamp - now) >= cfg.prewarm_min_ttl_seconds and cand.has_access_token:
+            continue
+        if cand.id and refresh_fn(cfg, cand.id):
+            refreshed.append(cand.email)
+    return refreshed

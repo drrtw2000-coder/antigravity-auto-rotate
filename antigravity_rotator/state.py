@@ -68,21 +68,52 @@ class RotatorState:
         cutoff = now - 3600.0
         return sum(1 for r in self.rotation_history if float(r.get("at", 0.0)) >= cutoff)
 
+    def was_resumed(
+        self,
+        old_conv_id: str,
+        *,
+        from_email: str | None = None,
+        target_email: str | None = None,
+        now: float | None = None,
+        same_account_ttl_seconds: float = 3600.0,
+        legacy_ttl_seconds: float = 600.0,
+    ) -> bool:
+        """Prevent duplicate resumes for the same switch while allowing re-resume across accounts."""
+        if not old_conv_id:
+            return False
+        entry = self.resumed_conversations.get(old_conv_id)
+        if not isinstance(entry, dict):
+            return False
+        now = time.time() if now is None else now
+        age = max(0.0, now - float(entry.get("at") or 0.0))
+        prev_target = str(entry.get("target_email") or "").strip().lower()
+        prev_from = str(entry.get("from_email") or "").strip().lower()
+
+        if target_email and prev_target and prev_target == target_email.strip().lower():
+            return age < same_account_ttl_seconds
+        if from_email and prev_from:
+            return prev_from == from_email.strip().lower() and age < same_account_ttl_seconds
+        return age < legacy_ttl_seconds
+
     def record_resumed(
         self,
         old_conv_id: str,
         new_conv_id: str,
         *,
         target_email: str,
+        from_email: str | None = None,
         now: float | None = None,
     ) -> None:
         now = time.time() if now is None else now
         if old_conv_id and new_conv_id:
-            self.resumed_conversations[old_conv_id] = {
+            rec: dict[str, Any] = {
                 "new_conversation_id": new_conv_id,
                 "at": now,
                 "target_email": target_email,
             }
+            if from_email:
+                rec["from_email"] = from_email
+            self.resumed_conversations[old_conv_id] = rec
         # Prune resumed entries older than 7 days
         week_ago = now - 7 * 86400
         self.resumed_conversations = {
@@ -122,7 +153,13 @@ class RotatorState:
         if len(self.rotation_history) > 200:
             self.rotation_history = self.rotation_history[-200:]
         if old_conv_id and new_conv_id:
-            self.record_resumed(old_conv_id, new_conv_id, target_email=to_email, now=completed)
+            self.record_resumed(
+                old_conv_id,
+                new_conv_id,
+                target_email=to_email,
+                from_email=from_email,
+                now=completed,
+            )
         else:
             week_ago = now - 7 * 86400
             self.resumed_conversations = {

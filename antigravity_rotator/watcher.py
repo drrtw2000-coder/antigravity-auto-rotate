@@ -11,11 +11,15 @@ from typing import Any, Callable
 from .config import RotatorConfig
 from .eligibility import (
     HttpPostFn,
+    PoolCheckResult,
     RefreshFn,
+    _parse_rfc3339,
     default_http_post,
     default_refresh_account,
+    prewarm_next_tokens,
     select_next_account,
 )
+import json
 from .resume import (
     HubInfo,
     RpcCallFn,
@@ -78,6 +82,33 @@ def _group_events_by_root(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return winners
 
 
+def _append_live_snapshot(cfg: RotatorConfig, checked: list[PoolCheckResult], *, now: float) -> None:
+    """Persist metadata-only quota snapshot from the watcher's live probe (zero extra API calls)."""
+    compact = []
+    for res in checked:
+        if res.skipped_cooldown or not res.email:
+            continue
+        rst_ts = _parse_rfc3339(res.gemini_reset_time)
+        compact.append(
+            {
+                "email": res.email,
+                "eligible": bool(res.eligible),
+                "frac": round(float(res.gemini_fraction), 5) if res.gemini_fraction is not None else None,
+                "reset_ts": round(float(rst_ts), 1) if rst_ts is not None else None,
+            }
+        )
+    if not compact:
+        return
+    snap_path = Path(cfg.state_dir) / "quota-snapshots.jsonl"
+    try:
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(snap_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": round(now, 3), "source": "live", "accounts": compact}, ensure_ascii=False) + "\n")
+            fh.flush()
+    except OSError:
+        pass
+
+
 def process_queued_events(
     cfg: RotatorConfig,
     *,
@@ -134,7 +165,7 @@ def process_queued_events(
             checked_hub = False
             for ev in grouped_events:
                 cid = _event_root_id(ev)
-                if not cid or cid in state.resumed_conversations:
+                if not cid or state.was_resumed(cid, target_email=current_email, now=now):
                     continue
                 detected_at = float(ev.get("detected_at") or 0.0)
                 is_pre_switch = detected_at > 0 and detected_at <= switch_cutoff
@@ -226,6 +257,8 @@ def process_queued_events(
         refresh_fn=refresh_fn,
         now=now,
     )
+    if not dry_run and _checked:
+        _append_live_snapshot(cfg, _checked, now=now)
 
     if selected is None:
         if not dry_run:
@@ -312,7 +345,10 @@ def process_queued_events(
     pending_targets: list[dict[str, Any]] = []
     for ev in targets:
         cid = _event_root_id(ev)
-        if cid and (cid in seen_cids or cid in state.resumed_conversations):
+        if cid and (
+            cid in seen_cids
+            or state.was_resumed(cid, from_email=current_email, target_email=selected.email, now=switch_completed_ts)
+        ):
             continue
         if cid:
             seen_cids.add(cid)
@@ -368,7 +404,13 @@ def process_queued_events(
     )
     for r in resumed_sessions:
         if r["old_conv"] and r["new_conv"] and r["old_conv"] != old_conv:
-            state.record_resumed(r["old_conv"], r["new_conv"], target_email=selected.email, now=switch_completed_ts)
+            state.record_resumed(
+                r["old_conv"],
+                r["new_conv"],
+                target_email=selected.email,
+                from_email=current_email,
+                now=switch_completed_ts,
+            )
     save_state(cfg, state, now=now)
 
     resumed_ids = [r["new_conv"] for r in resumed_sessions if r["new_conv"]]
@@ -417,11 +459,21 @@ def run_watcher(cfg: RotatorConfig) -> int:
             logging.info("Another watcher instance already holds %s; exiting.", cfg.lock_path)
             return 0
         logging.info("Watcher started (state_dir=%s)", cfg.state_dir)
+        next_prewarm_at = time.time() + 15.0
         while True:
             try:
                 outcome = process_queued_events(cfg)
                 if outcome.action != "noop":
                     logging.info("Outcome: %s | %s", outcome.action, outcome.message)
+                elif cfg.enabled and cfg.prewarm_enabled and time.time() >= next_prewarm_at:
+                    next_prewarm_at = time.time() + max(300, int(cfg.prewarm_interval_seconds))
+                    try:
+                        active = get_active_app_account(cfg)
+                        refreshed = prewarm_next_tokens(cfg, load_state(cfg), current_email=active)
+                        if refreshed:
+                            logging.info("Pre-warmed %d token(s): %s", len(refreshed), ", ".join(refreshed))
+                    except Exception as pw_exc:
+                        logging.warning("Pre-warm skipped: %s", pw_exc)
             except Exception as exc:
                 logging.exception("Unhandled error in watcher loop: %s", exc)
             time.sleep(max(0.2, cfg.poll_interval_seconds))

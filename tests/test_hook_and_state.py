@@ -127,3 +127,20 @@ def test_state_persists_last_switch_completed_ts_with_legacy_default(tmp_path: P
     save_state(cfg, legacy, now=612.5)
     reloaded = load_state(cfg)
     assert reloaded.last_switch_completed_ts == 612.5
+
+
+def test_state_was_resumed_allows_re_resume_on_different_account(tmp_path: Path):
+    cfg = RotatorConfig(state_dir=str(tmp_path / "state"))
+    st = load_state(cfg)
+    st.record_resumed("conv-x", "conv-x2", from_email="a@gmail.com", target_email="b@gmail.com", now=1000.0)
+    # Same switch / same target within TTL -> dedup
+    assert st.was_resumed("conv-x", from_email="a@gmail.com", target_email="b@gmail.com", now=1050.0) is True
+    assert st.was_resumed("conv-x", target_email="b@gmail.com", now=1050.0) is True
+    # Later continued on account B and rotated to C -> MUST allow resume!
+    assert st.was_resumed("conv-x", from_email="b@gmail.com", target_email="c@gmail.com", now=1100.0) is False
+    # Same account A again after 1h -> MUST allow resume!
+    assert st.was_resumed("conv-x", from_email="a@gmail.com", target_email="c@gmail.com", now=5000.0) is False
+    # Legacy entry with no from_email -> dedup within 10m, allow afterwards
+    st.resumed_conversations["legacy-1"] = {"new_conversation_id": "leg-2", "at": 1000.0, "target_email": "b@gmail.com"}
+    assert st.was_resumed("legacy-1", from_email="c@gmail.com", target_email="d@gmail.com", now=1200.0) is True
+    assert st.was_resumed("legacy-1", from_email="c@gmail.com", target_email="d@gmail.com", now=1700.0) is False

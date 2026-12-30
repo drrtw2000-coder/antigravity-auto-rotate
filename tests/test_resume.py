@@ -38,7 +38,7 @@ def test_build_handoff_prompt_redacts_transcript_secrets(tmp_path: Path):
     prompt = build_handoff_prompt(
         {
             "conversationId": "conv-1",
-            "workspacePaths": ["/path/to/demo"],
+            "workspacePaths": ["C:/work/demo"],
             "transcriptPath": str(tp),
             "lastUserInput": "Finish deploy",
             "errorSummary": "RESOURCE_EXHAUSTED (code 429): Individual quota reached",
@@ -79,11 +79,12 @@ def test_resume_conversation_creates_handoff_with_model_fallback(tmp_path: Path)
     assert new_id == "new-conv-99"
     assert "new-conv-99" in msg
     assert cfg.last_handoff_path.is_file()
-    # Verified fallback stripped invalid model and preserved projectId
+    # Verified ReadProject lookup + fallback stripped invalid model and preserved projectId
     assert calls[0][0] == "GetConversation"
-    assert calls[1][0] == "CreateConversation" and calls[1][1]["model"] == "weird-model-id"
-    assert calls[2][0] == "CreateConversation" and "model" not in calls[2][1]
-    assert calls[2][1]["projectId"] == "proj-9"
+    assert calls[1][0] == "ReadProject" and calls[1][1]["id"] == "proj-9"
+    assert calls[2][0] == "CreateConversation" and calls[2][1]["model"] == "weird-model-id"
+    assert calls[3][0] == "CreateConversation" and "model" not in calls[3][1]
+    assert calls[3][1]["projectId"] == "proj-9"
     assert (cfg.handoffs_dir / "old-9.md").is_file()
 
 
@@ -155,6 +156,13 @@ def test_format_resumed_title_deduplicates_stacked_prefixes(tmp_path: Path):
     )
     assert format_resumed_title("  [resumed #2] [Resumed] Task\nName  ") == "[Resumed] Task Name"
     assert format_resumed_title("[Resumed] [Resumed]", fallback="abc-123") == "[Resumed] abc-123"
+    assert (
+        format_resumed_title(
+            "↺ antigravity-doctor · ↺ antigravity-doctor · [Resumed] Quota Fix",
+            project_name="antigravity-doctor",
+        )
+        == "↺ antigravity-doctor · Quota Fix"
+    )
 
     cfg = RotatorConfig(state_dir=str(tmp_path / "state"))
     hub = HubInfo(pid=222, http_port=1002, csrf_token="tok", ls_version="2.43.1", path=tmp_path / "h.json")
@@ -163,6 +171,8 @@ def test_format_resumed_title_deduplicates_stacked_prefixes(tmp_path: Path):
     def fake_rpc(url, headers, body):
         if url.endswith("/GetConversation"):
             return 200, {"metadata": {"projectId": "p1"}, "annotations": {"title": "[Resumed] [Resumed] My Session"}}
+        if url.endswith("/ReadProject"):
+            return 200, {"project": {"id": "p1", "name": "antigravity-doctor"}}
         seen_titles.append(body["title"])
         return 200, {"conversation": {"id": "new-1"}}
 
@@ -175,5 +185,5 @@ def test_format_resumed_title_deduplicates_stacked_prefixes(tmp_path: Path):
         rpc_call=fake_rpc,
     )
     assert new_id == "new-1"
-    assert seen_titles == ["[Resumed] My Session"]
+    assert seen_titles == ["↺ antigravity-doctor · My Session"]
     assert "[Resumed] [Resumed]" not in (cfg.handoffs_dir / "old-1.md").read_text(encoding="utf-8")
